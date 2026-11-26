@@ -197,6 +197,7 @@ struct NeuralNetwork {
     std::atomic<uint> active_threads;
     std::atomic<uint> current_index;
     std::vector<float> initial_gradients;
+    uint num_threads;
     uint input_size;
     uint output_size;
     uint job_id = 0;
@@ -206,13 +207,12 @@ struct NeuralNetwork {
         COMPUTE,
         REDUCE
     }state;
-
-    NeuralNetwork(uint batch_size) : batch_size(batch_size) {
+    NeuralNetwork(uint batch_size, uint num_threads) : batch_size(batch_size), num_threads(num_threads) {
         terminate_pool = false;
         active_threads = 0;
         job_id = 0;
 
-            for (uint i = 0; i < std::thread::hardware_concurrency(); i++) {
+            for (uint i = 0; i < this->num_threads; i++) {
             threads.push_back(std::thread([this, i]() {
                 uint my_last_job = 0;
                 while (true) {
@@ -237,13 +237,13 @@ struct NeuralNetwork {
                     if (active_threads == 0) {
                         state = REDUCE;
                         thread_bell.notify_all();
-                        active_threads = std::thread::hardware_concurrency();
+                        active_threads = this->num_threads;
                     }else {
                         thread_bell.wait(lock, [&](){return state == REDUCE;});
                     }
                     lock.unlock();
                     for (auto& layer: layers) {
-                        layer->reduce_thread_gradients(i, std::thread::hardware_concurrency());
+                        layer->reduce_thread_gradients(i, this->num_threads);
                     }
                     lock.lock();
                     --active_threads;
@@ -256,6 +256,8 @@ struct NeuralNetwork {
             }));
         }
     }
+
+    NeuralNetwork(uint batch_size):NeuralNetwork(batch_size, std::thread::hardware_concurrency()){}
 
     void forward(float* initial_input, uint batch_index) {
         float* current_input = initial_input;
@@ -284,7 +286,7 @@ struct NeuralNetwork {
         current_batch_input = batch_inputs;
         current_batch_labels = batch_labels;
         batch_size = current_batch_size;
-        active_threads = std::thread::hardware_concurrency();
+        active_threads = num_threads;
         job_id++;
         current_index = 0;
         state = State::COMPUTE;
@@ -307,6 +309,9 @@ struct NeuralNetwork {
         lock.unlock();
         for (std::thread& thread : threads) {
             thread.join();
+        }
+        for (auto* layer: layers) {
+            delete layer;
         }
     }
 
@@ -404,27 +409,39 @@ int main() {
     }
     std::cout << "Successfully loaded " << num_labels << " pairs.\n";
 
-    NeuralNetwork nn(BATCH_SIZE);
+    std::vector<uint> thread_numbers = {1,2,4,8,10,14};
 
-    uint thread_number = std::thread::hardware_concurrency();
+    for (uint thread_number : thread_numbers) {
+        NeuralNetwork nn(BATCH_SIZE, thread_number);
+        DenseLayer* l1 = new DenseLayer(IMAGE_SIZE, 128, true, BATCH_SIZE, thread_number);
+        l1->initialize_weights();
+        nn.layers.push_back(l1);
 
-    DenseLayer* l1 = new DenseLayer(IMAGE_SIZE, 128, true, BATCH_SIZE, thread_number);
-    l1->initialize_weights();
-    nn.layers.push_back(l1);
+        DenseLayer* l2 = new DenseLayer(128, NUM_CLASSES, false, BATCH_SIZE, thread_number);
+        l2->initialize_weights();
+        nn.layers.push_back(l2);
 
-    DenseLayer* l2 = new DenseLayer(128, NUM_CLASSES, false, BATCH_SIZE, thread_number);
-    l2->initialize_weights();
-    nn.layers.push_back(l2);
+        nn.compile();
 
-    nn.compile();
-
-    for (uint i = 0; i < 50; i++) {
-        for (uint j = 0; j < num_images; j += BATCH_SIZE) {
-            nn.train_on_batch(images + j * IMAGE_SIZE, labels + j * NUM_CLASSES, std::min(BATCH_SIZE, (num_images - j)), LEARNING_RATE);
+        for (uint i = 0; i < 2; i++) {
+            for (uint j = 0; j <  num_images; j += BATCH_SIZE) {
+                nn.train_on_batch(images + j * IMAGE_SIZE, labels + j * NUM_CLASSES, std::min(BATCH_SIZE, (num_images - j)), LEARNING_RATE);
+            }
+            std::cout << "--- Warmup Epoch " << i << "\n";
         }
+        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        for (uint i = 0; i < 10; i++) {
+            for (uint j = 0; j < num_images; j += BATCH_SIZE) {
+                nn.train_on_batch(images + j * IMAGE_SIZE, labels + j * NUM_CLASSES, std::min(BATCH_SIZE, (num_images - j)), LEARNING_RATE);
+            }
+            std::cout << "--- Epoch " << i << "\n";
+        }
+        std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now();
+        auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
         float acc = calculate_accuracy(nn, test_images, test_labels, num_test_images);
-        std::cout << "--- Epoch " << i << " ---\nAccuracy: " << acc * 100.0f << "%\n\n";
+        std::cout <<"Num threads:--"<<thread_number<<"-- Training time: " << duration << " ms\t"<<"Accuracy: "<< acc * 100.0f << "%\n";
     }
+
 
     delete[] images;
     delete[] labels;
