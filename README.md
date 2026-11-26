@@ -51,6 +51,26 @@ The engine was natively benchmarked on an Apple M4 Pro (14 physical cores). Due 
 
 ---
 
+## Strong-Scaling Benchmarks
+
+Benchmarked on **Apple M4 Pro** (14 physical cores: 10 Performance + 4 Efficiency, 24 GB unified memory) compiled in Release mode (`-O3 -DNDEBUG -mcpu=native`).
+* **Workload:** 2-layer MLP (`784 -> 128 -> 10`, ReLU + Softmax), batch size `128`, SGD (`lr = 0.1`), 60,000 training samples per epoch.
+* **Methodology:** Dataset pre-loaded into RAM; 2 untimed warm-up epochs followed by 10 timed training epochs (`std::chrono::steady_clock`), isolating pure forward/backward passes, barrier synchronization, and parameter updates from test-set evaluation.
+
+| Threads | 10-Epoch Time (ms) | Avg Epoch (ms) | Throughput (samples/s) | Speedup vs. 1T | Parallel Efficiency | Test Acc (12 ep) |
+|---:|---:|---:|---:|---:|---:|---:|
+| **1** | 22,522 | 2,252.2 | 26,641 | 1.00× | 100.0% | 87.11% |
+| **2** | 12,262 | 1,226.2 | 48,932 | 1.84× | 91.8% | 87.03% |
+| **4** | 6,446 | 644.6 | 93,081 | 3.49× | 87.3% | 87.29% |
+| **8** | 3,427 | 342.7 | 175,080 | 6.57× | 82.1% | 86.88% |
+| **10** | 3,121 | 312.1 | 192,246 | 7.22× | 72.2% | 87.07% |
+| **14** | **3,034** | **303.4** | **197,759** | **7.42×** | **53.0%** | **86.95%** |
+
+### Architectural Observations
+* **Homogeneous P-Core Scaling (`1 -> 10` threads):** Dynamic work-stealing via `std::atomic::fetch_add` during the `COMPUTE` phase paired with lock-free Thread-Local Storage (TLS) gradient lanes delivers a **7.22× speedup** at **72.2% parallel efficiency** across all 10 Performance cores.
+* **Asymmetric Silicon & Amdahl Tail (`10 -> 14` threads):** Adding the 4 slower Efficiency cores reaches **7.42×** (**197.8k samples/s**), with diminishing returns driven by static equal-slice partitioning during `REDUCE` (straggler wait at the second barrier), 40% higher TLS reduction memory traffic, and serial `update_parameters` execution (`469` updates/epoch).
+
+
 ## 🛠️ Build & Run Instructions
 
 ### Prerequisites
